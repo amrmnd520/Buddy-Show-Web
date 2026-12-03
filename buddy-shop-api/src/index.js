@@ -18,6 +18,7 @@ import { sweepGifts } from './gift.js';
 import * as agent from './agent.js';
 import { facebookFeed } from './feed.js';
 import { getBrandLogos, setBrandLogo } from './brands.js';
+import { teamAll, teamCreate, teamUpdate, teamDelete, teamUpload, teamFile, teamLow } from './team.js';
 import { shiftReport } from './shiftmail.js';
 import { posOrders, posRecordOrder, posOrderStatus, posHandoff, posFind } from './posorders.js';
 import { checkOpenShifts } from './shiftwatch.js';
@@ -383,6 +384,24 @@ export default {
       const user = await whoIs(request, env);
       if (!user) return fail(401, 'Дахин нэвтэрнэ үү');
       if (request.method === 'GET' && path === '/api/me') return json({ user });
+      // ---- team workspace (buddyshop.mn/team) ----
+      if (path.startsWith('/api/team')) {
+        const noStore = { 'cache-control': 'no-store' };
+        if (request.method === 'GET' && path === '/api/team') return json(await teamAll(env, user), 200, noStore);
+        if (request.method === 'GET' && path === '/api/team/low') return json(await teamLow(env, getTop), 200, noStore);
+        if (request.method === 'POST' && path === '/api/team/items') { const r = await teamCreate(env, user, await request.json().catch(() => ({})), tg.notify); return json(r[1], r[0]); }
+        const ti = path.match(/^\/api\/team\/items\/(\d+)$/);
+        if (ti && request.method === 'PUT') { const r = await teamUpdate(env, user, Number(ti[1]), await request.json().catch(() => ({})), tg.notify); return json(r[1], r[0]); }
+        if (ti && request.method === 'DELETE') { const r = await teamDelete(env, user, Number(ti[1])); return json(r[1], r[0]); }
+        if (request.method === 'POST' && path === '/api/team/files') { const r = await teamUpload(request, env, user, url); return json(r[1], r[0]); }
+        if (request.method === 'GET' && path.startsWith('/api/team/files/')) {
+          const res = await teamFile(env, decodeURIComponent(path.slice('/api/team/files/'.length)));
+          if (!res) return fail(404, 'Файл олдсонгүй');
+          for (const [k, v] of Object.entries(CORS)) res.headers.set(k, v);
+          return res;
+        }
+        return fail(404, 'Not found');
+      }
       if (request.method === 'PUT' && path === '/api/brands') { const r = await setBrandLogo(env, await request.json().catch(() => ({}))); return json(r[1], r[0]); }
       if (request.method === 'POST' && path === '/api/upload') return uploadImage(request, env, url, user);
       if (path.startsWith('/api/telegram')) {

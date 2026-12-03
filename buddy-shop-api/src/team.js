@@ -160,15 +160,72 @@ export async function teamUpload(request, env, user, url) {
   const body = await request.arrayBuffer();
   if (!body.byteLength) return [400, { error: 'Файл хоосон байна' }];
   if (body.byteLength > MAX_FILE) return [413, { error: 'Файл 25MB-аас их байна' }];
-  const name = String(url.searchParams.get('name') || 'file').replace(/[\\/\u0000-\u001f]/g, ' ').trim().slice(0, 120) || 'file';
+  const name = cleanName(url.searchParams.get('name'));
   const key = `team/${new Date().toISOString().slice(0, 10)}/${crypto.randomUUID()}.${ext}`;
   await env.IMAGES.put(key, body, { httpMetadata: { contentType: type }, customMetadata: { by: user, name: encodeURIComponent(name) } });
   return [200, { ok: true, file: { key, name, size: body.byteLength, type, by: user, at: new Date().toISOString() } }];
 }
 
-export async function teamFile(env, key) {
-  if (!/^team\/\d{4}-\d{2}-\d{2}\/[0-9a-f-]{36}\.[a-z0-9]{2,5}$/.test(String(key || ''))) return null;
-  const obj = await env.IMAGES.get(key);
+// Big files (catalogues are often 50–300 MB) go up in pieces: a Worker request body is capped at
+// 100 MB, so the page cuts the file into 10 MB parts and R2 joins them (multipart upload).
+const MAX_BIG = 600 * 1024 * 1024;
+const KEY_RE = /^team\/\d{4}-\d{2}-\d{2}\/[0-9a-f-]{36}\.[a-z0-9]{2,5}$/;
+const cleanName = (n) => String(n || 'file').replace(/[\\/\u0000-\u001f]/g, ' ').trim().slice(0, 120) || 'file';
+
+export async function teamUploadStart(env, user, body) {
+  const type = String((body && body.type) || '').toLowerCase(), ext = FILE_TYPES[type];
+  if (!ext) return [415, { error: 'PDF, Excel, Word, CSV эсвэл зураг оруулна уу' }];
+  const size = Number(body.size) || 0;
+  if (size <= 0) return [400, { error: 'Файл хоосон байна' }];
+  if (size > MAX_BIG) return [413, { error: 'Файл 600MB-аас их байна' }];
+  const name = cleanName(body.name);
+  const key = `team/${new Date().toISOString().slice(0, 10)}/${crypto.randomUUID()}.${ext}`;
+  const mp = await env.IMAGES.createMultipartUpload(key, { httpMetadata: { contentType: type }, customMetadata: { by: user, name: encodeURIComponent(name) } });
+  return [200, { ok: true, key, uploadId: mp.uploadId, partSize: 10 * 1024 * 1024 }];
+}
+export async function teamUploadPart(request, env, url) {
+  const key = url.searchParams.get('key'), uploadId = url.searchParams.get('uploadId'), n = Number(url.searchParams.get('part'));
+  if (!KEY_RE.test(String(key)) || !uploadId || !(n >= 1 && n <= 1000)) return [400, { error: 'Хүсэлт буруу' }];
+  const body = await request.arrayBuffer();
+  if (!body.byteLength || body.byteLength > 30 * 1024 * 1024) return [400, { error: 'Хэсгийн хэмжээ буруу' }];
+  const part = await env.IMAGES.resumeMultipartUpload(key, uploadId).uploadPart(n, body);
+  return [200, { ok: true, part: { partNumber: part.partNumber, etag: part.etag } }];
+}
+export async function teamUploadDone(env, user, body) {
+  const key = String((body && body.key) || ''), parts = Array.isArray(body.parts) ? body.parts : [];
+  if (!KEY_RE.test(key) || !body.uploadId || !parts.length) return [400, { error: 'Хүсэлт буруу' }];
+  const obj = await env.IMAGES.resumeMultipartUpload(key, String(body.uploadId))
+    .complete(parts.map((p) => ({ partNumber: Number(p.partNumber), etag: String(p.etag) })).sort((a, b) => a.partNumber - b.partNumber));
+  return [200, { ok: true, file: { key, name: cleanName(body.name), size: obj.size, type: String(body.type || ''), by: user, at: new Date().toISOString() } }];
+}
+
+// A member asks for a link (signed, good for 20 minutes) and the browser opens it directly, so a
+// 300 MB catalogue streams into the PDF viewer instead of being loaded into the page first.
+const te = new TextEncoder();
+async function sign(env, text) {
+  const k = await crypto.subtle.importKey('raw', te.encode(env.TOKEN_SECRET || ''), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return [...new Uint8Array(await crypto.subtle.sign('HMAC', k, te.encode(text)))].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+export async function teamFileLink(env, key, origin) {
+  if (!KEY_RE.test(String(key || '')) || !env.TOKEN_SECRET) return [400, { error: 'Файл буруу' }];
+  if (!(await env.IMAGES.head(key))) return [404, { error: 'Файл олдсонгүй' }];
+  const e = Date.now() + 20 * 60e3;
+  return [200, { url: `${origin}/team-file/${key}?e=${e}&s=${await sign(env, `teamfile:${key}:${e}`)}` }];
+}
+export async function teamFilePublic(request, env, key, url) {
+  const e = Number(url.searchParams.get('e')), s = String(url.searchParams.get('s') || '');
+  if (!KEY_RE.test(String(key || '')) || !env.TOKEN_SECRET || !(e > Date.now())) return null;
+  const want = await sign(env, `teamfile:${key}:${e}`);
+  if (s.length !== want.length) return null;
+  let diff = 0; for (let i = 0; i < s.length; i++) diff |= s.charCodeAt(i) ^ want.charCodeAt(i);
+  if (diff) return null;
+  return teamFile(env, key, request);
+}
+
+export async function teamFile(env, key, request) {
+  if (!KEY_RE.test(String(key || ''))) return null;
+  const ranged = !!(request && request.headers.get('range'));
+  const obj = await env.IMAGES.get(key, ranged ? { range: request.headers } : undefined);
   if (!obj) return null;
   const headers = new Headers();
   obj.writeHttpMetadata(headers);
@@ -177,6 +234,14 @@ export async function teamFile(env, key) {
   headers.set('content-disposition', `inline; filename*=UTF-8''${encodeURIComponent(name)}`);
   headers.set('cache-control', 'private, no-store');
   headers.set('x-content-type-options', 'nosniff');
+  headers.set('accept-ranges', 'bytes');
+  if (ranged && obj.range && obj.range.length != null) {
+    const off = obj.range.offset || 0;
+    headers.set('content-range', `bytes ${off}-${off + obj.range.length - 1}/${obj.size}`);
+    headers.set('content-length', String(obj.range.length));
+    return new Response(obj.body, { status: 206, headers });
+  }
+  headers.set('content-length', String(obj.size));
   return new Response(obj.body, { headers });
 }
 

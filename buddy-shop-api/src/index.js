@@ -18,7 +18,7 @@ import { sweepGifts } from './gift.js';
 import * as agent from './agent.js';
 import { facebookFeed } from './feed.js';
 import { getBrandLogos, setBrandLogo } from './brands.js';
-import { teamAll, teamCreate, teamUpdate, teamDelete, teamUpload, teamFile, teamLow } from './team.js';
+import { teamAll, teamCreate, teamUpdate, teamDelete, teamUpload, teamFile, teamLow, teamUploadStart, teamUploadPart, teamUploadDone, teamFileLink, teamFilePublic } from './team.js';
 import { shiftReport } from './shiftmail.js';
 import { posOrders, posRecordOrder, posOrderStatus, posHandoff, posFind } from './posorders.js';
 import { checkOpenShifts } from './shiftwatch.js';
@@ -176,6 +176,11 @@ export default {
       if (request.method === 'GET' && path === '/api/brands') return json(await getBrandLogos(env), 200, { 'cache-control': 'no-store' });
       // Meta Commerce Manager scheduled feed (Facebook / Instagram catalog)
       if (request.method === 'GET' && path === '/feed/facebook.csv') return facebookFeed(env);
+      // a team file opened through a signed, short-lived link (see team.js)
+      if (request.method === 'GET' && path.startsWith('/team-file/')) {
+        const res = await teamFilePublic(request, env, decodeURIComponent(path.slice('/team-file/'.length)), url);
+        return res || new Response('Холбоосын хугацаа дууссан. Багийн хуудаснаас дахин нээнэ үү.', { status: 403, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+      }
       if (request.method === 'POST' && path === '/api/login') return login(request, env);
       if (request.method === 'POST' && path === '/api/staff/forgot') {
         const b = await request.json().catch(() => ({}));
@@ -393,6 +398,10 @@ export default {
         const ti = path.match(/^\/api\/team\/items\/(\d+)$/);
         if (ti && request.method === 'PUT') { const r = await teamUpdate(env, user, Number(ti[1]), await request.json().catch(() => ({})), tg.notify); return json(r[1], r[0]); }
         if (ti && request.method === 'DELETE') { const r = await teamDelete(env, user, Number(ti[1])); return json(r[1], r[0]); }
+        if (request.method === 'POST' && path === '/api/team/files/start') { const r = await teamUploadStart(env, user, await request.json().catch(() => ({}))); return json(r[1], r[0]); }
+        if (request.method === 'PUT' && path === '/api/team/files/part') { const r = await teamUploadPart(request, env, url); return json(r[1], r[0]); }
+        if (request.method === 'POST' && path === '/api/team/files/done') { const r = await teamUploadDone(env, user, await request.json().catch(() => ({}))); return json(r[1], r[0]); }
+        if (request.method === 'GET' && path === '/api/team/link') { const r = await teamFileLink(env, url.searchParams.get('key'), url.origin); return json(r[1], r[0], noStore); }
         if (request.method === 'POST' && path === '/api/team/files') { const r = await teamUpload(request, env, user, url); return json(r[1], r[0]); }
         if (request.method === 'GET' && path.startsWith('/api/team/files/')) {
           const res = await teamFile(env, decodeURIComponent(path.slice('/api/team/files/'.length)));

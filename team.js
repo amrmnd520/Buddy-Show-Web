@@ -82,20 +82,46 @@
   async function openFile(f) {
     const w = window.open('', '_blank');           // opened now, while the click is still «fresh» for the browser
     try {
-      const res = await fetch(API + '/api/team/files/' + f.key, { headers: { authorization: 'Bearer ' + token() } });
-      if (!res.ok) throw new Error('Файл нээгдсэнгүй');
-      const url = URL.createObjectURL(await res.blob());
-      if (w) w.location = url; else { const a = document.createElement('a'); a.href = url; a.download = f.name; a.click(); }
-      setTimeout(() => URL.revokeObjectURL(url), 120000);
+      const d = await api('/api/team/link?key=' + encodeURIComponent(f.key));   // signed link, 20 minutes
+      if (w) w.location = d.url; else location.href = d.url;
     } catch (e) { if (w) w.close(); toast(e.message, true); }
   }
   function pickFile(accept) {
     return new Promise(resolve => { const i = document.createElement('input'); i.type = 'file'; i.accept = accept || '.pdf,.xlsx,.xls,.docx,.csv,image/*'; i.onchange = () => resolve(i.files[0] || null); i.click(); });
   }
+  const TYPE_BY_EXT = { pdf: 'application/pdf', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', xls: 'application/vnd.ms-excel', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', csv: 'text/csv', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };
+  let progress = null;
+  function showProgress(text) {
+    if (text == null) { if (progress) progress.remove(); progress = null; return; }
+    if (!progress) { progress = document.createElement('div'); progress.className = 'msg'; document.body.appendChild(progress); }
+    progress.textContent = text;
+  }
+  // small files go in one request; big ones (catalogues) in 10 MB parts, each retried if the connection drops
   async function uploadFile(file) {
-    if (file.size > 25 * 1048576) throw new Error('Файл 25MB-аас их байна');
-    const d = await api('/api/team/files?name=' + encodeURIComponent(file.name), { method: 'POST', body: file, headers: { 'content-type': file.type || 'application/octet-stream' } });
-    return d.file;
+    const type = file.type || TYPE_BY_EXT[(file.name.split('.').pop() || '').toLowerCase()] || 'application/octet-stream';
+    if (file.size > 600 * 1048576) throw new Error('Файл 600MB-аас их байна');
+    try {
+      if (file.size <= 8 * 1048576) {
+        showProgress('Илгээж байна…');
+        const d = await api('/api/team/files?name=' + encodeURIComponent(file.name), { method: 'POST', body: file, headers: { 'content-type': type } });
+        return d.file;
+      }
+      const st = await api('/api/team/files/start', { method: 'POST', body: JSON.stringify({ name: file.name, type, size: file.size }) });
+      const n = Math.ceil(file.size / st.partSize), parts = [];
+      for (let i = 0; i < n; i++) {
+        showProgress(`Илгээж байна… ${Math.round(i / n * 100)}% (${size(file.size)})`);
+        const chunk = file.slice(i * st.partSize, Math.min(file.size, (i + 1) * st.partSize));
+        let err;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          try { const d = await api(`/api/team/files/part?key=${encodeURIComponent(st.key)}&uploadId=${encodeURIComponent(st.uploadId)}&part=${i + 1}`, { method: 'PUT', body: chunk, headers: { 'content-type': 'application/octet-stream' } }); parts.push(d.part); err = null; break; }
+          catch (e) { err = e; await new Promise(r => setTimeout(r, 1500 * (attempt + 1))); }
+        }
+        if (err) throw new Error('Илгээлт тасарлаа: ' + err.message);
+      }
+      showProgress('Хадгалж байна…');
+      const d = await api('/api/team/files/done', { method: 'POST', body: JSON.stringify({ key: st.key, uploadId: st.uploadId, parts, name: file.name, type }) });
+      return d.file;
+    } finally { showProgress(null); }
   }
 
   /* ---------- shell ---------- */
@@ -286,7 +312,7 @@
     let files = [...(d.files || [])];
     const filesByKey = k => files.find(f => f.key === k);
     m.querySelector('[data-close2]').onclick = () => m.close();
-    m.querySelector('[data-addpf]').onclick = async () => { const f = await pickFile('image/*'); if (!f) return; try { toast('Илгээж байна…'); const up = await uploadFile(f); files.push(up); m.querySelector('#pf').insertAdjacentHTML('beforeend', `<button type="button" class="file" data-file="${esc(up.key)}">🖼 <span><b>${esc(up.name)}</b> <span class="meta">${size(up.size)}</span></span><span class="x" data-rmpf="${esc(up.key)}">✕</span></button>`); } catch (e) { toast(e.message, true); } };
+    m.querySelector('[data-addpf]').onclick = async () => { const f = await pickFile('image/*'); if (!f) return; try { const up = await uploadFile(f); files.push(up); m.querySelector('#pf').insertAdjacentHTML('beforeend', `<button type="button" class="file" data-file="${esc(up.key)}">🖼 <span><b>${esc(up.name)}</b> <span class="meta">${size(up.size)}</span></span><span class="x" data-rmpf="${esc(up.key)}">✕</span></button>`); } catch (e) { toast(e.message, true); } };
     m.querySelector('#pf').onclick = e => { const x = e.target.closest('[data-rmpf]'); if (x) { e.stopPropagation(); files = files.filter(f => f.key !== x.dataset.rmpf); x.closest('.file').remove(); return; } const b = e.target.closest('[data-file]'); if (b) { e.stopPropagation(); const f = filesByKey(b.dataset.file); if (f) openFile(f); } };
     const de = m.querySelector('[data-delete]'); if (de) de.onclick = () => { if (confirm('Устгах уу?')) run(async () => { await remove(p.id); m.close(); }, 'Устгалаа'); };
     m.querySelector('[data-save]').onclick = () => run(async () => {
@@ -339,7 +365,7 @@
     if ((el = q('[data-addbrand]'))) return run(async () => { const it = await create('brand', { name: el.dataset.addbrand, files: [] }); S.view = 'brand'; S.brandId = it.id; });
     if ((el = q('[data-rmfile]'))) { e.stopPropagation(); const b = byId(S.brandId); if (b && confirm('Файлыг устгах уу?')) run(() => update(b.id, { data: { ...b.data, files: (b.data.files || []).filter(f => f.key !== el.dataset.rmfile) }, comment: 'Файл хассан' }), 'Устгалаа'); return; }
     if ((el = q('[data-file]'))) { const b = byId(S.brandId), f = b && (b.data.files || []).find(x => x.key === el.dataset.file); if (f) openFile(f); return; }
-    if ((el = q('[data-upload]'))) return (async () => { const b = byId(S.brandId), f = await pickFile(); if (!b || !f) return; toast('Илгээж байна…'); run(async () => { const up = await uploadFile(f); up.kind = el.dataset.upload; await update(b.id, { data: { ...b.data, files: [...(b.data.files || []), up] }, comment: `Файл нэмсэн: ${up.name}` }); }, 'Файл нэмэгдлээ'); })();
+    if ((el = q('[data-upload]'))) return (async () => { const b = byId(S.brandId), f = await pickFile(); if (!b || !f) return; run(async () => { const up = await uploadFile(f); up.kind = el.dataset.upload; await update(b.id, { data: { ...b.data, files: [...(b.data.files || []), up] }, comment: `Файл нэмсэн: ${up.name}` }); }, 'Файл нэмэгдлээ'); })();
     if ((el = q('[data-edit]'))) return brandForm(byId(el.dataset.edit));
     if ((el = q('[data-brand]'))) return go('brand', { brandId: Number(el.dataset.brand) });
     if ((el = q('[data-order]'))) return orderDetail(Number(el.dataset.order));
